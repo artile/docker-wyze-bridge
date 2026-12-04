@@ -613,13 +613,18 @@ func (s *Session) calling() error {
 	// For relay-only cameras (no LAN IP, like GW_BE1), the CALLING ACK typically
 	// returns peer=0.0.0.0:0 — this is NORMAL. The P2P server TCP relay fallback
 	// in startRelayActivation() handles this case. Do NOT fast-fail on 0.0.0.0:0.
-	var callingRelayIP net.IP
-	var callingRelayPort uint16
-	var peerOuterPort, peerSessionPort, peerLanPort uint16
-	var peerOuterIP net.IP
-
-	for i := 0; i < 20; i++ {
-		s.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	// The server sends account frames (0xAA device info, 0xA7 device list,
+	// 0xB1, 0x0D) around the CALLING ACK; there are more of them on an
+	// account with more devices. MTP_RES can arrive after a dozen of them,
+	// so the wait is bounded by time, never by a frame count (MR-3039).
+	col := newCallingCollector(s.prefix, s.cfg.CameraLanIP)
+	collectEnd := time.Now().Add(callingCollectTimeout)
+	for {
+		readDeadline, ok := col.readDeadline(time.Now(), collectEnd)
+		if !ok {
+			break
+		}
+		s.conn.SetReadDeadline(readDeadline)
 		n, err := s.conn.Read(buf)
 		if err != nil {
 			break
@@ -633,66 +638,15 @@ func (s *Session) calling() error {
 		if decrypted == nil {
 			continue
 		}
-
-		sub := decrypted[1]
-
-		// CALLING ACK
-		if sub == SubTypeCalling && n >= 38 {
-			callingRelayIP = net.IPv4(decrypted[32], decrypted[33], decrypted[34], decrypted[35])
-			callingRelayPort = binary.LittleEndian.Uint16(decrypted[36:38])
-			log.Printf("%s CALLING ACK: peer=%s:%d", s.prefix, callingRelayIP, callingRelayPort)
-
-			// For relay-only cameras (0.0.0.0:0, no LAN IP), don't wait 3s
-			// per iteration for MTP_RES that never comes. Do one quick read
-			// then break — every second counts for TCP relay matching.
-			if callingRelayIP.Equal(net.IPv4zero) && s.cfg.CameraLanIP == "" {
-				s.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-				n2, err2 := s.conn.Read(buf)
-				if err2 == nil && n2 >= 24 {
-					if d2, _ := TryDecrypt(buf, n2, result.SessionKey, s.pwdKey); d2 != nil && d2[1] == 0xA3 {
-						log.Printf("%s late MTP_RES after relay-only ACK", s.prefix)
-						// Fall through to next iteration which will parse it
-						continue
-					}
-				}
-				log.Printf("%s relay-only: breaking CALLING loop early (no MTP_RES)", s.prefix)
-				break
-			}
-		}
-
-		// MTP_RES_RESPONSE
-		if sub == 0xA3 && n >= 0x68 {
-			peerOuterPort = binary.LittleEndian.Uint16(decrypted[0x58:0x5A])
-			peerOuterIP = net.IPv4(decrypted[0x60], decrypted[0x61], decrypted[0x62], decrypted[0x63])
-			peerSessionPort = binary.LittleEndian.Uint16(decrypted[0x5E:0x60])
-			if n >= 0x68 {
-				peerLanPort = binary.LittleEndian.Uint16(decrypted[0x5A:0x5C])
-			}
-			log.Printf("%s MTP_RES: outer=%s:%d session=%d lan=%d",
-				s.prefix, peerOuterIP, peerOuterPort, peerSessionPort, peerLanPort)
-
-			// Parse relay nodes
-			if n >= 0x7B {
-				relayV4Count := int(decrypted[0x78])
-				if relayV4Count > 32 {
-					relayV4Count = 32
-				}
-				relayOff := 0x7A
-				for ri := 0; ri < relayV4Count && relayOff+16 <= n; ri++ {
-					rFlags := binary.LittleEndian.Uint16(decrypted[relayOff+8 : relayOff+10])
-					rPort := binary.LittleEndian.Uint16(decrypted[relayOff+10 : relayOff+12])
-					rIP := net.IPv4(decrypted[relayOff+12], decrypted[relayOff+13], decrypted[relayOff+14], decrypted[relayOff+15])
-					isTCP := (rFlags>>2)&1 == 1
-					relaySessID := binary.LittleEndian.Uint64(decrypted[relayOff : relayOff+8])
-					s.relayAddrs = append(s.relayAddrs, RelayAddr{IP: rIP, Port: rPort, TCP: isTCP, SessionID: relaySessID})
-					relayOff += 16
-				}
-				log.Printf("%s got %d relay addresses", s.prefix, len(s.relayAddrs))
-			}
-			// Break immediately — relay servers expire quickly
+		if col.handle(decrypted, n, time.Now()) {
 			break
 		}
 	}
+	col.finish()
+	callingRelayIP, callingRelayPort := col.relayIP, col.relayPort
+	peerOuterIP, peerOuterPort := col.peerOuterIP, col.peerOuterPort
+	peerSessionPort, peerLanPort := col.peerSessionPort, col.peerLanPort
+	s.relayAddrs = append(s.relayAddrs, col.relayAddrs...)
 
 	if callingRelayIP == nil && s.cfg.CameraLanIP == "" && len(s.relayAddrs) == 0 {
 		return fmt.Errorf("no CALLING response (no relay, no LAN)")
