@@ -587,7 +587,11 @@ type DeviceInfo struct {
 // Payload structure (from live traffic analysis, verified with 2-device payload):
 //
 //	[0:4]   opt_flags
-//	[4:8]   device_count (uint32 LE)
+//	[4:6]   device count, first group (uint16 LE)
+//	[6:8]   device count, second group (uint16 LE)
+//	        The list holds both groups. The second count is 0 on a small
+//	        account, so [4:8] read as one uint32 was correct only until
+//	        it changed (MR-3039: 08 00 04 00 = 12 devices).
 //	Per device (44 bytes each):
 //	  [0:4]  TID low 32 bits
 //	  [4:8]  TID high 32 bits (account ID fragment)
@@ -599,7 +603,7 @@ func ParseInitInfoResp(payload []byte) []DeviceInfo {
 		return nil
 	}
 
-	count := int(binary.LittleEndian.Uint32(payload[4:8]))
+	count := int(binary.LittleEndian.Uint16(payload[4:6])) + int(binary.LittleEndian.Uint16(payload[6:8]))
 	if count < 1 || count > 32 {
 		// Implausible count — likely a foreign-session frame that passed TryDecrypt
 		// with the wrong key; caller will silently skip it.
