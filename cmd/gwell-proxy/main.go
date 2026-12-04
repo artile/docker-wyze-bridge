@@ -70,6 +70,7 @@ type proxyOpts struct {
 	demandGrace        time.Duration
 	ffmpegRate         string
 	pace               bool
+	cameraRefresh      time.Duration
 }
 
 // demand tracks viewers per stream (-on-demand) and serves -control-addr.
@@ -196,6 +197,7 @@ func main() {
 	flag.DurationVar(&opts.demandGrace, "demand-grace", 10*time.Second, "with -on-demand: end the session after the last viewer has been gone this long")
 	flag.BoolVar(&opts.pace, "pace", false, "write H.264 to ffmpeg one access unit per measured frame interval; smooths the bursts of the relay so frames get distinct timestamps (needs -escape-nal)")
 	flag.StringVar(&opts.ffmpegRate, "ffmpeg-rate", "15", "ffmpeg input -r (near-constant-rate timestamps); 0 = no -r, wallclock timestamps (use with -pace)")
+	flag.DurationVar(&opts.cameraRefresh, "camera-refresh", time.Minute, "poll the bridge's camera list this often: start a worker for a camera added after start, stop the worker of a camera gone for 2 polls (0 = only the list at start)")
 	flag.BoolVar(&opts.keepPublisher, "keep-publisher", false, "keep the ffmpeg RTSP publisher (and so the go2rtc producer) alive across P2P reconnects; viewers see a short freeze instead of a stream restart")
 	flag.Parse()
 	log.Printf("[main] deadman=%s stall=%s reconnect-delay=%s keep-publisher=%v escape-nal=%v pace=%v ffmpeg-rate=%s", *deadmanTimeout, opts.stallTimeout, opts.reconnectDelay, opts.keepPublisher, opts.escapeNAL, opts.pace, opts.ffmpegRate)
@@ -256,22 +258,23 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 
 	// Start per-camera goroutines with stagger
-	var wg sync.WaitGroup
 	stopCh := make(chan struct{})
+	cams := newCameraSet(func(cameraID string, stop <-chan struct{}) {
+		runCamera(client, cameraID, *rtspHost, *rtspPort, *dumpDir, *ffmpegLogLevel, *deadmanTimeout, stop)
+	})
 
-	for i, camID := range cameraIDs {
+	for i := range cameraIDs {
 		// On demand a camera only registers here; connectMu still keeps
 		// handshakes one at a time.
 		if i > 0 && !opts.onDemand {
 			log.Printf("[main] Staggering camera start (%s)...", cameraStagger)
 			time.Sleep(cameraStagger)
 		}
+		cams.reconcile(cameraIDs[:i+1])
+	}
 
-		wg.Add(1)
-		go func(cameraID string) {
-			defer wg.Done()
-			runCamera(client, cameraID, *rtspHost, *rtspPort, *dumpDir, *ffmpegLogLevel, *deadmanTimeout, stopCh)
-		}(camID)
+	if opts.cameraRefresh > 0 {
+		go watchCameras(client.GetCameraList, cams, opts.cameraRefresh, stopCh)
 	}
 
 	// Token refresh loop
@@ -297,7 +300,7 @@ func main() {
 	sig := <-sigCh
 	log.Printf("[main] Received signal %v, shutting down...", sig)
 	close(stopCh)
-	wg.Wait()
+	cams.stopAll()
 	log.Println("[main] Shutdown complete")
 }
 
@@ -361,7 +364,7 @@ func getSharedState() (*gwell.AccessToken, string, []gwell.DeviceInfo) {
 
 // runCamera is the reconnect loop for a single camera.
 func runCamera(client *wyzeShimClient, cameraID string,
-	rtspHost string, rtspPort int, dumpDir string, ffmpegLogLevel string, deadmanTimeout time.Duration, stopCh chan struct{}) {
+	rtspHost string, rtspPort int, dumpDir string, ffmpegLogLevel string, deadmanTimeout time.Duration, stopCh <-chan struct{}) {
 
 	pub := &publisher{}
 	defer pub.close()
@@ -370,6 +373,7 @@ func runCamera(client *wyzeShimClient, cameraID string,
 		return
 	}
 	demand.register(cameraID, streamPath)
+	defer demand.unregister(cameraID, streamPath)
 	delay := opts.reconnectDelay
 	var lastMint time.Time
 	lastStreamed := false
@@ -465,7 +469,7 @@ func runCamera(client *wyzeShimClient, cameraID string,
 // It acquires connectMu to serialize the P2P handshake phase.
 // It returns streamed=true when the session reached the streaming state.
 func streamCamera(client *wyzeShimClient, cameraID, streamPath string, pub *publisher,
-	rtspHost string, rtspPort int, dumpDir string, ffmpegLogLevel string, deadmanTimeout time.Duration, stopCh chan struct{}) (streamed bool, err error) {
+	rtspHost string, rtspPort int, dumpDir string, ffmpegLogLevel string, deadmanTimeout time.Duration, stopCh <-chan struct{}) (streamed bool, err error) {
 
 	// Get device info for stream name and LAN IP
 	info, err := client.GetDeviceInfo(cameraID)
@@ -535,6 +539,22 @@ func streamCamera(client *wyzeShimClient, cameraID, streamPath string, pub *publ
 	log.Printf("[%s] Acquired connect lock, starting P2P session", cameraID)
 
 	token, serverAddr, devices := getSharedState()
+	if !hasDevice(devices, cameraID) {
+		// A camera added to the account after the last discovery is not
+		// in the cached device list. Without it the session falls back
+		// to the first device and would publish another camera's
+		// picture under this stream path.
+		log.Printf("[%s] not in the P2P device list (%d device(s)), running discovery", cameraID, len(devices))
+		if err := refreshDiscovery(client, cameraID, true); err != nil {
+			connectMu.Unlock()
+			return false, fmt.Errorf("discovery for a new camera: %w", err)
+		}
+		token, serverAddr, devices = getSharedState()
+		if !hasDevice(devices, cameraID) {
+			connectMu.Unlock()
+			return false, fmt.Errorf("camera not in the P2P device list after discovery")
+		}
+	}
 
 	// Release the handshake lock as soon as this camera streams (or
 	// after cameraStagger at the latest) so the other cameras do not
@@ -685,7 +705,7 @@ func (p *publisher) close() {
 // resolveStreamPath returns the RTSP path of a camera: its stream name
 // from the shim (the camera ID when empty), with GWELL_STREAM_PREFIX. It
 // retries until the shim answers or stop closes.
-func resolveStreamPath(client *wyzeShimClient, cameraID string, stopCh chan struct{}) (string, bool) {
+func resolveStreamPath(client *wyzeShimClient, cameraID string, stopCh <-chan struct{}) (string, bool) {
 	for {
 		info, err := client.GetDeviceInfo(cameraID)
 		if err == nil {
@@ -708,4 +728,15 @@ func resolveStreamPath(client *wyzeShimClient, cameraID string, stopCh chan stru
 		case <-time.After(10 * time.Second):
 		}
 	}
+}
+
+// hasDevice reports whether the P2P device list holds the camera. The
+// session selects its target device by this name.
+func hasDevice(devices []gwell.DeviceInfo, cameraID string) bool {
+	for _, d := range devices {
+		if d.Name == cameraID {
+			return true
+		}
+	}
+	return false
 }

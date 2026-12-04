@@ -63,6 +63,17 @@ func (h *demandHub) register(cameraID, stream string) {
 	}
 }
 
+// unregister removes a camera that left the account. A stream name now
+// held by another camera stays.
+func (h *demandHub) unregister(cameraID, stream string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if c, ok := h.cams[stream]; ok && c.camera == cameraID {
+		delete(h.cams, stream)
+		h.cond.Broadcast()
+	}
+}
+
 // acquire counts one viewer; it returns false for an unknown stream.
 func (h *demandHub) acquire(stream string) bool {
 	h.mu.Lock()
